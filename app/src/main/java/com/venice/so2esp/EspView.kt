@@ -14,6 +14,8 @@ class EspView(ctx: Context) : View(ctx) {
 
     @Volatile var cropLeft = 0f
     @Volatile var cropWidth = 1f
+    @Volatile var cropTop = 0f
+    @Volatile var cropHeight = 1f
 
     private val d = resources.displayMetrics.density
 
@@ -45,6 +47,7 @@ class EspView(ctx: Context) : View(ctx) {
     fun setInfo(s: String) { info = s; postInvalidate() }
 
     private fun mx(x: Float) = (cropLeft + x * cropWidth) * width
+    private fun my(y: Float) = (cropTop + y * cropHeight) * height
 
     override fun onDraw(c: Canvas) {
         super.onDraw(c)
@@ -60,16 +63,17 @@ class EspView(ctx: Context) : View(ctx) {
             var minX = w; var minY = h; var maxX = 0f; var maxY = 0f
             for (lm in p) {
                 if (lm.visibility().orElse(0f) < 0.4f) continue
-                val x = mx(lm.x()); val y = lm.y() * h
+                val x = mx(lm.x()); val y = my(lm.y())
                 if (x < minX) minX = x; if (x > maxX) maxX = x
                 if (y < minY) minY = y; if (y > maxY) maxY = y
             }
             if (maxX - minX < 10f) continue
+            if (maxX - minX > w * 0.45f) continue
             c.drawRect(minX, minY, maxX, maxY, box)
             for (l in links) {
                 val a = p[l[0]]; val b = p[l[1]]
                 if (a.visibility().orElse(0f) < 0.4f || b.visibility().orElse(0f) < 0.4f) continue
-                c.drawLine(mx(a.x()), a.y()*h, mx(b.x()), b.y()*h, line)
+                c.drawLine(mx(a.x()), my(a.y()), mx(b.x()), my(b.y()), line)
             }
         }
     }
