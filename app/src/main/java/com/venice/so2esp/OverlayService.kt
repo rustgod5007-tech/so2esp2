@@ -170,35 +170,45 @@ class OverlayService : Service() {
             longSide = maxOf(dm.widthPixels, dm.heightPixels) / 2
             shortSide = minOf(dm.widthPixels, dm.heightPixels) / 2
 
-            val r = ImageReader.newInstance(longSide, shortSide, PixelFormat.RGBA_8888, 2)
+            val r = ImageReader.newInstance(longSide, shortSide, PixelFormat.RGBA_8888, 3)
             reader = r
             r.setOnImageAvailableListener({ ir ->
+                if (!busy.compareAndSet(false, true)) return@setOnImageAvailableListener
+                var img: Image? = null
                 try {
-                    val img = ir.acquireLatestImage() ?: return@setOnImageAvailableListener
-                    val now = System.currentTimeMillis()
-                    if (now - lastFrameAt < 60L || !busy.compareAndSet(false, true)) {
-                        img.close(); return@setOnImageAvailableListener
-                    }
-                    lastFrameAt = now
-                    worker.execute {
-                        try {
-                            val iw = img.width
-                            val ih = img.height
-                            val full = toBitmap(img, iw, ih)
-                            val cw = (iw * 0.7f).toInt()
-                            val cl = ((iw - cw) / 2f).toInt()
-                            val crop = Bitmap.createBitmap(full, cl, 0, cw, ih)
-                            full.recycle()
-                            overlay?.cropLeft = cl.toFloat() / iw
-                            overlay?.cropWidth = cw.toFloat() / iw
-                            frames.incrementAndGet()
-                            landmarker?.detectAsync(BitmapImageBuilder(crop).build(), now)
-                            crop.recycle()
-                            stat()
-                        } catch (t: Throwable) { fail(t) }
-                        finally { busy.set(false); img.close() }
-                    }
-                } catch (t: Throwable) { fail(t) }
+                    img = ir.acquireLatestImage()
+                } catch (t: Throwable) {
+                    busy.set(false)
+                    return@setOnImageAvailableListener
+                }
+                val frame = img ?: run {
+                    busy.set(false)
+                    return@setOnImageAvailableListener
+                }
+                val now = System.currentTimeMillis()
+                if (now - lastFrameAt < 60L) {
+                    frame.close(); busy.set(false)
+                    return@setOnImageAvailableListener
+                }
+                lastFrameAt = now
+                worker.execute {
+                    try {
+                        val iw = frame.width
+                        val ih = frame.height
+                        val full = toBitmap(frame, iw, ih)
+                        val cw = (iw * 0.7f).toInt()
+                        val cl = ((iw - cw) / 2f).toInt()
+                        val crop = Bitmap.createBitmap(full, cl, 0, cw, ih)
+                        full.recycle()
+                        overlay?.cropLeft = cl.toFloat() / iw
+                        overlay?.cropWidth = cw.toFloat() / iw
+                        frames.incrementAndGet()
+                        landmarker?.detectAsync(BitmapImageBuilder(crop).build(), now)
+                        crop.recycle()
+                        stat()
+                    } catch (t: Throwable) { fail(t) }
+                    finally { busy.set(false); frame.close() }
+                }
             }, handler)
 
             vd = projection?.createVirtualDisplay("esp", longSide, shortSide, dm.densityDpi,
