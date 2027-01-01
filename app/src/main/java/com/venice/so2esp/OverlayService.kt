@@ -71,6 +71,15 @@ class OverlayService : Service() {
         override fun onDisplayChanged(id: Int) { handler.post { onRotation() } }
     }
 
+    private val watchdog = object : Runnable {
+        override fun run() {
+            try {
+                if (System.currentTimeMillis() - lastFrameAt > 3000L) resurface(curW, curH)
+            } catch (_: Throwable) {}
+            handler.postDelayed(this, 2000L)
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         Thread.setDefaultUncaughtExceptionHandler { _, e -> fail(e) }
@@ -158,13 +167,13 @@ class OverlayService : Service() {
             dm.registerDisplayListener(rotationListener, handler)
 
             startCapture()
+            handler.postDelayed(watchdog, 2000L)
         } catch (t: Throwable) { fail(t) }
     }
 
     private fun newReader(w: Int, h: Int): ImageReader {
-        val r = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3)
+        val r = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 4)
         r.setOnImageAvailableListener({ ir ->
-            if (!busy.compareAndSet(false, true)) return@setOnImageAvailableListener
             var img: Image? = null
             try {
                 img = ir.acquireLatestImage()
@@ -172,8 +181,9 @@ class OverlayService : Service() {
                 busy.set(false)
                 return@setOnImageAvailableListener
             }
-            val frame = img ?: run {
-                busy.set(false)
+            val frame = img ?: return@setOnImageAvailableListener
+            if (!busy.compareAndSet(false, true)) {
+                frame.close()
                 return@setOnImageAvailableListener
             }
             val now = System.currentTimeMillis()
@@ -187,12 +197,19 @@ class OverlayService : Service() {
                     val iw = frame.width
                     val ih = frame.height
                     val full = toBitmap(frame, iw, ih)
+
+                    val cx = (iw * 0.15f).toInt()
                     val cw = (iw * 0.7f).toInt()
-                    val cl = ((iw - cw) / 2f).toInt()
-                    val crop = Bitmap.createBitmap(full, cl, 0, cw, ih)
+                    val cy = (ih * 0.18f).toInt()
+                    val ch = (ih * 0.64f).toInt()
+                    val crop = Bitmap.createBitmap(full, cx, cy, cw, ch)
                     full.recycle()
-                    overlay?.cropLeft = cl.toFloat() / iw
+
+                    overlay?.cropLeft = cx.toFloat() / iw
                     overlay?.cropWidth = cw.toFloat() / iw
+                    overlay?.cropTop = cy.toFloat() / ih
+                    overlay?.cropHeight = ch.toFloat() / ih
+
                     frames.incrementAndGet()
                     landmarker?.detectAsync(BitmapImageBuilder(crop).build(), now)
                     crop.recycle()
@@ -202,6 +219,20 @@ class OverlayService : Service() {
             }
         }, handler)
         return r
+    }
+
+    private fun resurface(w: Int, h: Int) {
+        val v = vd ?: return
+        if (w <= 0 || h <= 0) return
+        val old = reader
+        val nr = newReader(w, h)
+        reader = nr
+        curW = w
+        curH = h
+        v.setSurface(nr.surface)
+        lastFrameAt = System.currentTimeMillis()
+        try { old?.close() } catch (_: Throwable) {}
+        stat()
     }
 
     private fun startCapture() {
@@ -217,6 +248,7 @@ class OverlayService : Service() {
 
             val r = newReader(longSide, shortSide)
             reader = r
+            lastFrameAt = System.currentTimeMillis()
 
             vd = projection?.createVirtualDisplay("esp", longSide, shortSide, dm.densityDpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, r.surface, null, handler)
@@ -230,7 +262,6 @@ class OverlayService : Service() {
             val nr = d.rotation
             if (nr == rot) return
             rot = nr
-            val v = vd ?: return
 
             val dm = DisplayMetrics()
             @Suppress("DEPRECATION") d.getRealMetrics(dm)
@@ -239,15 +270,7 @@ class OverlayService : Service() {
             val h = if (nr == 0 || nr == 2) maxOf(dm.widthPixels, dm.heightPixels) / 2
                     else minOf(dm.widthPixels, dm.heightPixels) / 2
             if (w == curW && h == curH) { stat(); return }
-
-            val old = reader
-            val nr2 = newReader(w, h)
-            reader = nr2
-            curW = w
-            curH = h
-            v.setSurface(nr2.surface)
-            try { old?.close() } catch (_: Throwable) {}
-            stat()
+            resurface(w, h)
         } catch (t: Throwable) { fail(t) }
     }
 
@@ -316,6 +339,7 @@ class OverlayService : Service() {
     }
 
     override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
         try { reader?.close() } catch (_: Throwable) {}
         try { vd?.release() } catch (_: Throwable) {}
         try { projection?.stop() } catch (_: Throwable) {}
