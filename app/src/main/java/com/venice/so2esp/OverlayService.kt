@@ -62,8 +62,8 @@ class OverlayService : Service() {
     @Volatile private var lastPoses = 0
     @Volatile private var lastFrameAt = 0L
     @Volatile private var rot = 0
-    @Volatile private var longSide = 1280
-    @Volatile private var shortSide = 720
+    @Volatile private var curW = 0
+    @Volatile private var curH = 0
 
     private val rotationListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(id: Int) {}
@@ -161,55 +161,62 @@ class OverlayService : Service() {
         } catch (t: Throwable) { fail(t) }
     }
 
+    private fun newReader(w: Int, h: Int): ImageReader {
+        val r = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3)
+        r.setOnImageAvailableListener({ ir ->
+            if (!busy.compareAndSet(false, true)) return@setOnImageAvailableListener
+            var img: Image? = null
+            try {
+                img = ir.acquireLatestImage()
+            } catch (t: Throwable) {
+                busy.set(false)
+                return@setOnImageAvailableListener
+            }
+            val frame = img ?: run {
+                busy.set(false)
+                return@setOnImageAvailableListener
+            }
+            val now = System.currentTimeMillis()
+            if (now - lastFrameAt < 60L) {
+                frame.close(); busy.set(false)
+                return@setOnImageAvailableListener
+            }
+            lastFrameAt = now
+            worker.execute {
+                try {
+                    val iw = frame.width
+                    val ih = frame.height
+                    val full = toBitmap(frame, iw, ih)
+                    val cw = (iw * 0.7f).toInt()
+                    val cl = ((iw - cw) / 2f).toInt()
+                    val crop = Bitmap.createBitmap(full, cl, 0, cw, ih)
+                    full.recycle()
+                    overlay?.cropLeft = cl.toFloat() / iw
+                    overlay?.cropWidth = cw.toFloat() / iw
+                    frames.incrementAndGet()
+                    landmarker?.detectAsync(BitmapImageBuilder(crop).build(), now)
+                    crop.recycle()
+                    stat()
+                } catch (t: Throwable) { fail(t) }
+                finally { busy.set(false); frame.close() }
+            }
+        }, handler)
+        return r
+    }
+
     private fun startCapture() {
         try {
             val d = display ?: return
             val dm = DisplayMetrics()
             @Suppress("DEPRECATION") d.getRealMetrics(dm)
             rot = d.rotation
-            longSide = maxOf(dm.widthPixels, dm.heightPixels) / 2
-            shortSide = minOf(dm.widthPixels, dm.heightPixels) / 2
+            val longSide = maxOf(dm.widthPixels, dm.heightPixels) / 2
+            val shortSide = minOf(dm.widthPixels, dm.heightPixels) / 2
+            curW = longSide
+            curH = shortSide
 
-            val r = ImageReader.newInstance(longSide, shortSide, PixelFormat.RGBA_8888, 3)
+            val r = newReader(longSide, shortSide)
             reader = r
-            r.setOnImageAvailableListener({ ir ->
-                if (!busy.compareAndSet(false, true)) return@setOnImageAvailableListener
-                var img: Image? = null
-                try {
-                    img = ir.acquireLatestImage()
-                } catch (t: Throwable) {
-                    busy.set(false)
-                    return@setOnImageAvailableListener
-                }
-                val frame = img ?: run {
-                    busy.set(false)
-                    return@setOnImageAvailableListener
-                }
-                val now = System.currentTimeMillis()
-                if (now - lastFrameAt < 60L) {
-                    frame.close(); busy.set(false)
-                    return@setOnImageAvailableListener
-                }
-                lastFrameAt = now
-                worker.execute {
-                    try {
-                        val iw = frame.width
-                        val ih = frame.height
-                        val full = toBitmap(frame, iw, ih)
-                        val cw = (iw * 0.7f).toInt()
-                        val cl = ((iw - cw) / 2f).toInt()
-                        val crop = Bitmap.createBitmap(full, cl, 0, cw, ih)
-                        full.recycle()
-                        overlay?.cropLeft = cl.toFloat() / iw
-                        overlay?.cropWidth = cw.toFloat() / iw
-                        frames.incrementAndGet()
-                        landmarker?.detectAsync(BitmapImageBuilder(crop).build(), now)
-                        crop.recycle()
-                        stat()
-                    } catch (t: Throwable) { fail(t) }
-                    finally { busy.set(false); frame.close() }
-                }
-            }, handler)
 
             vd = projection?.createVirtualDisplay("esp", longSide, shortSide, dm.densityDpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, r.surface, null, handler)
@@ -224,13 +231,22 @@ class OverlayService : Service() {
             if (nr == rot) return
             rot = nr
             val v = vd ?: return
+
             val dm = DisplayMetrics()
             @Suppress("DEPRECATION") d.getRealMetrics(dm)
             val w = if (nr == 0 || nr == 2) minOf(dm.widthPixels, dm.heightPixels) / 2
                     else maxOf(dm.widthPixels, dm.heightPixels) / 2
             val h = if (nr == 0 || nr == 2) maxOf(dm.widthPixels, dm.heightPixels) / 2
                     else minOf(dm.widthPixels, dm.heightPixels) / 2
-            v.resize(w, h, dm.densityDpi)
+            if (w == curW && h == curH) { stat(); return }
+
+            val old = reader
+            val nr2 = newReader(w, h)
+            reader = nr2
+            curW = w
+            curH = h
+            v.setSurface(nr2.surface)
+            try { old?.close() } catch (_: Throwable) {}
             stat()
         } catch (t: Throwable) { fail(t) }
     }
